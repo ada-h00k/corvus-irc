@@ -14,7 +14,7 @@ Corvus (Qt)  ──JSON-RPC over stdin/stdout──▶  corvus-cli     (Signal)
 One account is one IRC server plus one nick. Corvus runs one `jsonRpc` process
 per account, so several servers can be connected at the same time.
 
-## What works in 0.1
+## What works in 1.0
 
 | Area | State |
 | --- | --- |

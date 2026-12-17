@@ -1,0 +1,182 @@
+name: Release assets
+
+# Builds the backend for every supported platform and attaches the archives
+# and their checksums to the GitHub release. A pushed version tag starts the
+# build; a manual run names the release tag as input. The release is created
+# as a draft, gets its assets, and is published afterwards: an immutable
+# release cannot receive assets once it is published.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag that receives the files
+        required: true
+        default: v1.0.0
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86_64
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            artifact: corvus-irc-linux-x86_64
+            file: corvus-irc
+          - name: Windows x86_64
+            runner: windows-2022
+            target: x86_64-pc-windows-msvc
+            artifact: corvus-irc-windows-x86_64
+            file: corvus-irc.exe
+          - name: macOS arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+            artifact: corvus-irc-macos-arm64
+            file: corvus-irc
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349a9a42dfc90579dd25f1ca # stable branch
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Set up MSVC
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+        with:
+          arch: x64
+
+      # Git for Windows ships GNU "link.exe" (usr\bin), which shadows the MSVC
+      # linker in bash steps and breaks Rust links.
+      - name: Remove GNU link.exe
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $gnu = 'C:\Program Files\Git\usr\bin\link.exe'
+          if (Test-Path $gnu) { Remove-Item $gnu -Force }
+          (Get-Command link.exe -All).Source
+
+      # ring assembles its crypto code with NASM on Windows.
+      - name: Install NASM
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm -y --no-progress
+            $nasmDir = 'C:\Program Files\NASM'
+            if (-not (Test-Path (Join-Path $nasmDir 'nasm.exe'))) {
+              throw 'NASM was not installed'
+            }
+            $nasmDir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+            $env:Path = "$nasmDir;$env:Path"
+          }
+          nasm -v
+
+      - name: Build
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cargo build --release --locked --target "${{ matrix.target }}"
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            strip "target/${{ matrix.target }}/release/${{ matrix.file }}"
+          fi
+
+      - name: Smoke test
+        shell: bash
+        run: |
+          set -euxo pipefail
+          "./target/${{ matrix.target }}/release/${{ matrix.file }}" --version
+
+      - name: Upload build output
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ matrix.artifact }}
+          path: target/${{ matrix.target }}/release/${{ matrix.file }}
+          if-no-files-found: error
+
+  publish:
+    name: Attach files to the release
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+
+      - name: Download build outputs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: corvus-irc-*
+          path: artifacts
+
+      - name: Package archives
+        shell: bash
+        run: |
+          set -euxo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          test -n "$version"
+          mkdir -p dist stage
+
+          mkdir -p stage/linux
+          cp artifacts/corvus-irc-linux-x86_64/corvus-irc stage/linux/corvus-irc
+          chmod 755 stage/linux/corvus-irc
+          tar -C stage/linux -czf "dist/corvus-irc-${version}-linux-x86_64.tar.gz" corvus-irc
+
+          mkdir -p stage/macos
+          cp artifacts/corvus-irc-macos-arm64/corvus-irc stage/macos/corvus-irc
+          chmod 755 stage/macos/corvus-irc
+          tar -C stage/macos -czf "dist/corvus-irc-${version}-macos-arm64.tar.gz" corvus-irc
+
+          mkdir -p stage/windows
+          cp artifacts/corvus-irc-windows-x86_64/corvus-irc.exe stage/windows/corvus-irc.exe
+          (cd stage/windows && zip -9 "../../dist/corvus-irc-${version}-windows-x86_64.zip" corvus-irc.exe)
+
+          (cd dist && find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' | sort | xargs sha256sum) > "$RUNNER_TEMP/SHA256SUMS"
+          mv "$RUNNER_TEMP/SHA256SUMS" dist/SHA256SUMS
+
+          ls -lh dist
+          cat dist/SHA256SUMS
+
+      - name: Upload to release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euxo pipefail
+          tag="$RELEASE_TAG"
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]]; then
+            echo "invalid release tag: $tag" >&2
+            exit 1
+          fi
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --draft --title "corvus-irc ${version}" --generate-notes
+          fi
+          gh release upload "$tag" dist/* --clobber
+          if [ "$(gh release view "$tag" --json isDraft --jq .isDraft)" = "true" ]; then
+            if [[ "$tag" == *-* ]]; then
+              gh release edit "$tag" --draft=false --prerelease=true --latest=false
+            else
+              gh release edit "$tag" --draft=false --prerelease=false --latest=true
+            fi
+          fi
+          gh release view "$tag" --json url,assets --jq '{url, files: [.assets[].name]}'

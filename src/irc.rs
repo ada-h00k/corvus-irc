@@ -792,6 +792,11 @@ async fn run_connection(
                         }
                     }
                     IrcCommand::NOTICE(target, body) => {
+                        // Connection notices such as "*** Checking Ident" and
+                        // "*** No ident response" arrive before registration.
+                        if !registered {
+                            continue;
+                        }
                         let nick = source_nick
                             .clone()
                             .unwrap_or_else(|| "server".to_owned());

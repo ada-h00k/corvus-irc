@@ -1487,7 +1487,7 @@ async fn run_connection(
                         pending_list = Some(PendingList {
                             entries: Vec::new(),
                             reply,
-                            deadline: tokio::time::Instant::now() + Duration::from_secs(15),
+                            deadline: tokio::time::Instant::now() + Duration::from_secs(30),
                         });
                     }
                     Request::Whois { nick, reply } => {

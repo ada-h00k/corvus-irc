@@ -76,9 +76,11 @@ log you out on the IRC server (IRC has no such logout).
 - `-a <account> jsonRpc`: JSON-RPC on stdin/stdout, one JSON object per line,
   logs on stderr
 - notifications: `receive` (envelopes) and `roomsChanged`
-- methods: `send`, `listGroups` / `listContacts` / `listIdentities`,
-  `joinRoom` / `createRoom`, `leaveRoom`, `roomInfo`, `updateRoom` (topic
-  only), `getProfile`, `getAvatar`, `sendTyping`
+- methods: `send` (optional `action` for CTCP ACTION),
+  `listGroups` / `listContacts` / `listIdentities` / `listChannels`,
+  `joinRoom` (optional `key`) / `createRoom`, `leaveRoom` (optional `reason`),
+  `roomInfo`, `updateRoom` (topic only), `whois`, `names`, `nick`, `command`,
+  `getProfile`, `getAvatar`, `sendTyping`
 - unsupported methods return an error
 
 Conversation keys follow the Corvus convention: channels are `g:#name`

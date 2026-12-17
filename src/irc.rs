@@ -27,14 +27,17 @@ enum Request {
         group: Option<String>,
         recipient: Option<String>,
         text: String,
+        action: bool,
         reply: oneshot::Sender<Result<Value, String>>,
     },
     Join {
         channel: String,
+        key: Option<String>,
         reply: oneshot::Sender<Result<String, String>>,
     },
     Leave {
         channel: String,
+        reason: Option<String>,
         reply: oneshot::Sender<Result<(), String>>,
     },
     Topic {
@@ -47,12 +50,57 @@ enum Request {
         active: bool,
         reply: oneshot::Sender<Result<(), String>>,
     },
+    List {
+        reply: oneshot::Sender<Result<Value, String>>,
+    },
+    Whois {
+        nick: String,
+        reply: oneshot::Sender<Result<Value, String>>,
+    },
+    Names {
+        channel: Option<String>,
+        reply: oneshot::Sender<Result<Value, String>>,
+    },
+    Nick {
+        nick: String,
+        reply: oneshot::Sender<Result<String, String>>,
+    },
+    Command {
+        line: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     Quit,
 }
 
 struct PendingJoin {
     channel: String,
     waiters: Vec<oneshot::Sender<Result<String, String>>>,
+    deadline: tokio::time::Instant,
+}
+
+struct PendingList {
+    entries: Vec<Value>,
+    reply: oneshot::Sender<Result<Value, String>>,
+    deadline: tokio::time::Instant,
+}
+
+struct PendingWhois {
+    nick: String,
+    lines: Vec<String>,
+    reply: oneshot::Sender<Result<Value, String>>,
+    deadline: tokio::time::Instant,
+}
+
+struct PendingNames {
+    channel: String,
+    names: Vec<String>,
+    reply: oneshot::Sender<Result<Value, String>>,
+    deadline: tokio::time::Instant,
+}
+
+struct PendingNick {
+    nick: String,
+    reply: oneshot::Sender<Result<String, String>>,
     deadline: tokio::time::Instant,
 }
 
@@ -193,6 +241,21 @@ fn fail_request(request: Request, message: &str) {
         Request::Typing { reply, .. } => {
             let _ = reply.send(Err(message));
         }
+        Request::List { reply } => {
+            let _ = reply.send(Err(message));
+        }
+        Request::Whois { reply, .. } => {
+            let _ = reply.send(Err(message));
+        }
+        Request::Names { reply, .. } => {
+            let _ = reply.send(Err(message));
+        }
+        Request::Nick { reply, .. } => {
+            let _ = reply.send(Err(message));
+        }
+        Request::Command { reply, .. } => {
+            let _ = reply.send(Err(message));
+        }
         Request::Quit => {}
     }
 }
@@ -303,12 +366,103 @@ fn resolve_pending_join(
     }
 }
 
-fn resolve_all_pending(pending: &mut HashMap<String, PendingJoin>, message: &str) {
-    for (_, entry) in pending.drain() {
+fn resolve_all_pending(
+    joins: &mut HashMap<String, PendingJoin>,
+    list: &mut Option<PendingList>,
+    whois: &mut Option<PendingWhois>,
+    names: &mut Option<PendingNames>,
+    nick: &mut Option<PendingNick>,
+    message: &str,
+) {
+    for (_, entry) in joins.drain() {
         for waiter in entry.waiters {
             let _ = waiter.send(Err(message.to_owned()));
         }
     }
+    if let Some(entry) = list.take() {
+        let _ = entry.reply.send(Err(message.to_owned()));
+    }
+    if let Some(entry) = whois.take() {
+        let _ = entry.reply.send(Err(message.to_owned()));
+    }
+    if let Some(entry) = names.take() {
+        let _ = entry.reply.send(Err(message.to_owned()));
+    }
+    if let Some(entry) = nick.take() {
+        let _ = entry.reply.send(Err(message.to_owned()));
+    }
+}
+
+/// Splits a raw IRC command line into the command and its arguments. A
+/// parameter starting with `:` is the trailing parameter and keeps its spaces.
+fn parse_raw_line(line: &str) -> Result<(String, Vec<String>), String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Err("the IRC command is empty".into());
+    }
+    if trimmed.contains(['\r', '\n']) {
+        return Err("an IRC command cannot contain line breaks".into());
+    }
+    let mut rest = trimmed;
+    let command = match rest.find(char::is_whitespace) {
+        Some(index) => {
+            let command = rest[..index].to_owned();
+            rest = rest[index..].trim_start();
+            command
+        }
+        None => {
+            let command = rest.to_owned();
+            rest = "";
+            command
+        }
+    };
+    if command.is_empty()
+        || command.len() > 32
+        || !command.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        return Err(format!("not a valid IRC command: {command:?}"));
+    }
+    let mut args = Vec::new();
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        if let Some(trailing) = rest.strip_prefix(':') {
+            args.push(trailing.to_owned());
+            break;
+        }
+        match rest.find(char::is_whitespace) {
+            Some(index) => {
+                args.push(rest[..index].to_owned());
+                rest = &rest[index..];
+            }
+            None => {
+                args.push(rest.to_owned());
+                break;
+            }
+        }
+    }
+    Ok((command.to_ascii_uppercase(), args))
+}
+
+fn valid_nick(nick: &str) -> bool {
+    !nick.is_empty()
+        && nick.len() <= 30
+        && !nick
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '#' | '&' | ':' | ','))
+}
+
+fn whois_target(args: &[String]) -> Option<&str> {
+    args.get(1).map(String::as_str)
+}
+
+fn whois_matches(pending: &Option<PendingWhois>, args: &[String]) -> bool {
+    pending.as_ref().is_some_and(|entry| {
+        whois_target(args)
+            .is_some_and(|nick| accounts::case_key(nick) == accounts::case_key(&entry.nick))
+    })
 }
 
 async fn run_connection(
@@ -373,6 +527,10 @@ async fn run_connection(
     let mut was_connected = false;
 
     let mut pending_joins: HashMap<String, PendingJoin> = HashMap::new();
+    let mut pending_list: Option<PendingList> = None;
+    let mut pending_whois: Option<PendingWhois> = None;
+    let mut pending_names: Option<PendingNames> = None;
+    let mut pending_nick: Option<PendingNick> = None;
 
     if let Err(error) = sender.send(IrcCommand::CAP(
         None,
@@ -405,11 +563,25 @@ async fn run_connection(
                         } else {
                             format!("the IRC connection failed: {error}")
                         };
-                        resolve_all_pending(&mut pending_joins, "the connection was lost");
+                        resolve_all_pending(
+                                &mut pending_joins,
+                                &mut pending_list,
+                                &mut pending_whois,
+                                &mut pending_names,
+                                &mut pending_nick,
+                                "the connection was lost",
+                            );
                         return (Err(hint), was_connected);
                     }
                     None => {
-                        resolve_all_pending(&mut pending_joins, "the connection was lost");
+                        resolve_all_pending(
+                                &mut pending_joins,
+                                &mut pending_list,
+                                &mut pending_whois,
+                                &mut pending_names,
+                                &mut pending_nick,
+                                "the connection was lost",
+                            );
                         return (Err("the IRC server closed the connection".into()), was_connected);
                     }
                 };
@@ -420,12 +592,26 @@ async fn run_connection(
                 match message.command {
                     IrcCommand::PING(token, _) => {
                         if let Err(error) = sender.send_pong(token) {
-                            resolve_all_pending(&mut pending_joins, "the connection was lost");
+                            resolve_all_pending(
+                                &mut pending_joins,
+                                &mut pending_list,
+                                &mut pending_whois,
+                                &mut pending_names,
+                                &mut pending_nick,
+                                "the connection was lost",
+                            );
                             return (Err(format!("cannot answer the server ping: {error}")), was_connected);
                         }
                     }
                     IrcCommand::ERROR(text) => {
-                        resolve_all_pending(&mut pending_joins, "the connection was lost");
+                        resolve_all_pending(
+                                &mut pending_joins,
+                                &mut pending_list,
+                                &mut pending_whois,
+                                &mut pending_names,
+                                &mut pending_nick,
+                                "the connection was lost",
+                            );
                         return (Err(format!("the IRC server closed the connection: {text}")), was_connected);
                     }
                     IrcCommand::CAP(_, sub, third, fourth) => {
@@ -452,7 +638,14 @@ async fn run_connection(
                                 if wanted.is_empty() {
                                     if !identified {
                                         if let Err(error) = client.identify() {
-                                            resolve_all_pending(&mut pending_joins, "the connection was lost");
+                                            resolve_all_pending(
+                                &mut pending_joins,
+                                &mut pending_list,
+                                &mut pending_whois,
+                                &mut pending_names,
+                                &mut pending_nick,
+                                "the connection was lost",
+                            );
                                             return (Err(format!("cannot log in to the IRC server: {error}")), was_connected);
                                         }
                                         identified = true;
@@ -465,7 +658,14 @@ async fn run_connection(
                                         None,
                                         Some(wanted.join(" ")),
                                     )) {
-                                        resolve_all_pending(&mut pending_joins, "the connection was lost");
+                                        resolve_all_pending(
+                                &mut pending_joins,
+                                &mut pending_list,
+                                &mut pending_whois,
+                                &mut pending_names,
+                                &mut pending_nick,
+                                "the connection was lost",
+                            );
                                         return (Err(format!("cannot request IRC capabilities: {error}")), was_connected);
                                     }
                                 }
@@ -478,13 +678,27 @@ async fn run_connection(
                                 }
                                 if sasl_granted && cfg.sasl_password.is_some() {
                                     if let Err(error) = sender.send(IrcCommand::AUTHENTICATE("PLAIN".to_owned())) {
-                                        resolve_all_pending(&mut pending_joins, "the connection was lost");
+                                        resolve_all_pending(
+                                &mut pending_joins,
+                                &mut pending_list,
+                                &mut pending_whois,
+                                &mut pending_names,
+                                &mut pending_nick,
+                                "the connection was lost",
+                            );
                                         return (Err(format!("cannot start SASL authentication: {error}")), was_connected);
                                     }
                                     sasl_in_progress = true;
                                 } else if !identified {
                                     if let Err(error) = client.identify() {
-                                        resolve_all_pending(&mut pending_joins, "the connection was lost");
+                                        resolve_all_pending(
+                                &mut pending_joins,
+                                &mut pending_list,
+                                &mut pending_whois,
+                                &mut pending_names,
+                                &mut pending_nick,
+                                "the connection was lost",
+                            );
                                         return (Err(format!("cannot log in to the IRC server: {error}")), was_connected);
                                     }
                                     identified = true;
@@ -497,7 +711,14 @@ async fn run_connection(
                                 }
                                 if !identified {
                                     if let Err(error) = client.identify() {
-                                        resolve_all_pending(&mut pending_joins, "the connection was lost");
+                                        resolve_all_pending(
+                                &mut pending_joins,
+                                &mut pending_list,
+                                &mut pending_whois,
+                                &mut pending_names,
+                                &mut pending_nick,
+                                "the connection was lost",
+                            );
                                         return (Err(format!("cannot log in to the IRC server: {error}")), was_connected);
                                     }
                                     identified = true;
@@ -523,7 +744,14 @@ async fn run_connection(
                             let last_was_full = chunks.last().map(|chunk| chunk.len() == 400).unwrap_or(false);
                             for chunk in chunks {
                                 if let Err(error) = sender.send(IrcCommand::AUTHENTICATE(chunk)) {
-                                    resolve_all_pending(&mut pending_joins, "the connection was lost");
+                                    resolve_all_pending(
+                                &mut pending_joins,
+                                &mut pending_list,
+                                &mut pending_whois,
+                                &mut pending_names,
+                                &mut pending_nick,
+                                "the connection was lost",
+                            );
                                     return (Err(format!("cannot send the SASL response: {error}")), was_connected);
                                 }
                             }
@@ -557,6 +785,42 @@ async fn run_connection(
                             sender_nick: nick.clone(),
                             sender_key: envelope::sender_key(&nick),
                             body,
+                            ts_ms,
+                        };
+                        if let Some(envelope) = incoming.to_envelope() {
+                            notify(shared, "receive", json!({"envelope": envelope}));
+                        }
+                    }
+                    IrcCommand::NOTICE(target, body) => {
+                        let nick = source_nick
+                            .clone()
+                            .unwrap_or_else(|| "server".to_owned());
+                        if nick.eq_ignore_ascii_case(&current_nick) {
+                            continue;
+                        }
+                        let Some(body) = envelope::clean_body(&body) else { continue };
+                        let body = body.trim();
+                        if body.is_empty() {
+                            continue;
+                        }
+                        let ts_ms = server_time.unwrap_or_else(envelope::now_ms);
+                        let group = if envelope::is_channel(&target) {
+                            let state = shared.state.lock().await;
+                            Some(
+                                state
+                                    .channels
+                                    .get(&accounts::case_key(&target))
+                                    .map(|channel| channel.name.clone())
+                                    .unwrap_or_else(|| target.clone()),
+                            )
+                        } else {
+                            None
+                        };
+                        let incoming = envelope::Incoming {
+                            group,
+                            sender_nick: nick.clone(),
+                            sender_key: envelope::sender_key(&nick),
+                            body: format!("[notice] {body}"),
                             ts_ms,
                         };
                         if let Some(envelope) = incoming.to_envelope() {
@@ -670,7 +934,17 @@ async fn run_connection(
                             }
                         }
                         if ours {
-                            current_nick = new_nick;
+                            current_nick = new_nick.clone();
+                            if let Some(entry) = pending_nick.take() {
+                                let _ = entry.reply.send(Ok(new_nick.clone()));
+                            }
+                            let mut config = shared.config.lock().await;
+                            if config.nick != new_nick {
+                                config.nick = new_nick;
+                                if let Err(error) = accounts::save_config(&config) {
+                                    eprintln!("corvus-irc: {error}");
+                                }
+                            }
                         }
                         if changed {
                             notify_rooms(shared);
@@ -719,7 +993,14 @@ async fn run_connection(
                                 sasl_sent = false;
                                 if !identified {
                                     if let Err(error) = client.identify() {
-                                        resolve_all_pending(&mut pending_joins, "the connection was lost");
+                                        resolve_all_pending(
+                                &mut pending_joins,
+                                &mut pending_list,
+                                &mut pending_whois,
+                                &mut pending_names,
+                                &mut pending_nick,
+                                "the connection was lost",
+                            );
                                         return (Err(format!("cannot log in to the IRC server: {error}")), was_connected);
                                     }
                                     identified = true;
@@ -731,7 +1012,14 @@ async fn run_connection(
                             | Response::ERR_SASLALREADY => {
                                 if sasl_sent || sasl_in_progress {
                                     let detail = args.last().cloned().unwrap_or_default();
-                                    resolve_all_pending(&mut pending_joins, "the connection was lost");
+                                    resolve_all_pending(
+                                &mut pending_joins,
+                                &mut pending_list,
+                                &mut pending_whois,
+                                &mut pending_names,
+                                &mut pending_nick,
+                                "the connection was lost",
+                            );
                                     return (
                                         Err(format!("SASL authentication failed: {detail}")),
                                         was_connected,
@@ -741,17 +1029,184 @@ async fn run_connection(
                             Response::ERR_PASSWDMISMATCH | Response::ERR_YOUREBANNEDCREEP => {
                                 if !registered {
                                     let detail = args.last().cloned().unwrap_or_default();
-                                    resolve_all_pending(&mut pending_joins, "the connection was lost");
+                                    resolve_all_pending(
+                                &mut pending_joins,
+                                &mut pending_list,
+                                &mut pending_whois,
+                                &mut pending_names,
+                                &mut pending_nick,
+                                "the connection was lost",
+                            );
                                     return (Err(format!("the IRC server refused the login: {detail}")), was_connected);
                                 }
                             }
                             Response::ERR_UNKNOWNCOMMAND => {
                                 if !identified && !cap_requested && !sasl_sent {
                                     if let Err(error) = client.identify() {
-                                        resolve_all_pending(&mut pending_joins, "the connection was lost");
+                                        resolve_all_pending(
+                                &mut pending_joins,
+                                &mut pending_list,
+                                &mut pending_whois,
+                                &mut pending_names,
+                                &mut pending_nick,
+                                "the connection was lost",
+                            );
                                         return (Err(format!("cannot log in to the IRC server: {error}")), was_connected);
                                     }
                                     identified = true;
+                                }
+                            }
+                            Response::RPL_LIST => {
+                                if let Some(entry) = pending_list.as_mut() {
+                                    if args.len() >= 3 {
+                                        let name = args[1].clone();
+                                        let users = args[2].parse::<u64>().unwrap_or(0);
+                                        let topic = args.get(3).cloned().unwrap_or_default();
+                                        entry.entries.push(json!({
+                                            "name": name,
+                                            "users": users,
+                                            "topic": topic,
+                                        }));
+                                    }
+                                }
+                            }
+                            Response::RPL_LISTEND => {
+                                if let Some(entry) = pending_list.take() {
+                                    let mut entries = entry.entries;
+                                    entries.sort_by(|a, b| {
+                                        let a_users = a.get("users").and_then(Value::as_u64).unwrap_or(0);
+                                        let b_users = b.get("users").and_then(Value::as_u64).unwrap_or(0);
+                                        b_users.cmp(&a_users).then_with(|| {
+                                            let a_name = a.get("name").and_then(Value::as_str).unwrap_or("");
+                                            let b_name = b.get("name").and_then(Value::as_str).unwrap_or("");
+                                            a_name
+                                                .to_ascii_lowercase()
+                                                .cmp(&b_name.to_ascii_lowercase())
+                                        })
+                                    });
+                                    let _ = entry.reply.send(Ok(json!({"channels": entries})));
+                                }
+                            }
+                            Response::RPL_WHOISUSER => {
+                                if whois_matches(&pending_whois, &args) {
+                                    if let Some(entry) = pending_whois.as_mut() {
+                                        let nick = args.get(1).cloned().unwrap_or_default();
+                                        let user = args.get(2).cloned().unwrap_or_default();
+                                        let host = args.get(3).cloned().unwrap_or_default();
+                                        let realname = args.get(5).cloned().unwrap_or_default();
+                                        let line = if realname.is_empty() {
+                                            format!("{nick} is {user}@{host}")
+                                        } else {
+                                            format!("{nick} is {user}@{host} ({realname})")
+                                        };
+                                        entry.lines.push(line);
+                                    }
+                                }
+                            }
+                            Response::RPL_WHOISSERVER => {
+                                if whois_matches(&pending_whois, &args) {
+                                    if let Some(entry) = pending_whois.as_mut() {
+                                        let server = args.get(2).cloned().unwrap_or_default();
+                                        let info = args.get(3).cloned().unwrap_or_default();
+                                        let line = if info.is_empty() {
+                                            format!("Server: {server}")
+                                        } else {
+                                            format!("Server: {server} ({info})")
+                                        };
+                                        entry.lines.push(line);
+                                    }
+                                }
+                            }
+                            Response::RPL_WHOISOPERATOR => {
+                                if whois_matches(&pending_whois, &args) {
+                                    if let Some(entry) = pending_whois.as_mut() {
+                                        let detail = args.last().cloned().unwrap_or_default();
+                                        entry.lines.push(if detail.is_empty() {
+                                            "IRC operator".to_owned()
+                                        } else {
+                                            detail
+                                        });
+                                    }
+                                }
+                            }
+                            Response::RPL_WHOISCHANNELS => {
+                                if whois_matches(&pending_whois, &args) {
+                                    if let Some(entry) = pending_whois.as_mut() {
+                                        let channels = args.last().cloned().unwrap_or_default();
+                                        if !channels.is_empty() {
+                                            entry.lines.push(format!("Channels: {channels}"));
+                                        }
+                                    }
+                                }
+                            }
+                            Response::RPL_WHOISIDLE => {
+                                if whois_matches(&pending_whois, &args) {
+                                    if let Some(entry) = pending_whois.as_mut() {
+                                        let idle = args.get(2).cloned().unwrap_or_default();
+                                        let signon = args.get(3).cloned().unwrap_or_default();
+                                        let mut line = format!("Idle: {idle} seconds");
+                                        if !signon.is_empty() {
+                                            line.push_str(&format!(", signed on {signon}"));
+                                        }
+                                        entry.lines.push(line);
+                                    }
+                                }
+                            }
+                            Response::RPL_AWAY => {
+                                if whois_matches(&pending_whois, &args) {
+                                    if let Some(entry) = pending_whois.as_mut() {
+                                        let away = args.last().cloned().unwrap_or_default();
+                                        if !away.is_empty() {
+                                            entry.lines.push(format!("Away: {away}"));
+                                        }
+                                    }
+                                }
+                            }
+                            Response::RPL_WHOISCERTFP => {
+                                if whois_matches(&pending_whois, &args) {
+                                    if let Some(entry) = pending_whois.as_mut() {
+                                        let detail = args.last().cloned().unwrap_or_default();
+                                        if !detail.is_empty() {
+                                            entry.lines.push(detail);
+                                        }
+                                    }
+                                }
+                            }
+                            Response::RPL_ENDOFWHOIS => {
+                                if whois_matches(&pending_whois, &args) {
+                                    if let Some(entry) = pending_whois.take() {
+                                        let _ = entry.reply.send(Ok(json!({
+                                            "nick": entry.nick,
+                                            "lines": entry.lines,
+                                        })));
+                                    }
+                                }
+                            }
+                            Response::ERR_NOSUCHNICK => {
+                                if whois_matches(&pending_whois, &args) {
+                                    if let Some(entry) = pending_whois.take() {
+                                        let detail = args.last().cloned().unwrap_or_default();
+                                        let message = if detail.is_empty() {
+                                            format!("no user named {}", entry.nick)
+                                        } else {
+                                            format!("{}: {detail}", entry.nick)
+                                        };
+                                        let _ = entry.reply.send(Err(message));
+                                    }
+                                }
+                            }
+                            Response::ERR_ERRONEOUSNICKNAME
+                            | Response::ERR_NICKNAMEINUSE
+                            | Response::ERR_NICKCOLLISION
+                            | Response::ERR_NONICKNAMEGIVEN => {
+                                if let Some(entry) = pending_nick.take() {
+                                    let detail = args.last().cloned().unwrap_or_default();
+                                    let message = if detail.is_empty() {
+                                        format!("cannot change the nickname to {}", entry.nick)
+                                    } else {
+                                        format!("cannot change the nickname to {}: {detail}", entry.nick)
+                                    };
+                                    let _ = entry.reply.send(Err(message));
                                 }
                             }
                             Response::RPL_TOPIC => {
@@ -791,7 +1246,43 @@ async fn run_connection(
                                             }
                                         }
                                     }
+                                    if let Some(entry) = pending_names.as_mut() {
+                                        if entry.channel.is_empty()
+                                            || accounts::case_key(&entry.channel) == lower
+                                        {
+                                            for token in names.split_whitespace() {
+                                                let nick = strip_nick_prefix(token);
+                                                if !nick.is_empty() {
+                                                    entry.names.push(nick.to_owned());
+                                                }
+                                            }
+                                        }
+                                    }
                                     notify_rooms(shared);
+                                }
+                            }
+                            Response::RPL_ENDOFNAMES => {
+                                let channel = args.get(1).cloned().unwrap_or_default();
+                                let matches = pending_names.as_ref().is_some_and(|entry| {
+                                    entry.channel.is_empty()
+                                        || accounts::case_key(&entry.channel)
+                                            == accounts::case_key(&channel)
+                                });
+                                if matches {
+                                    if let Some(entry) = pending_names.take() {
+                                        let mut names = entry.names;
+                                        names.sort_by_key(|name| name.to_ascii_lowercase());
+                                        names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+                                        let resolved = if entry.channel.is_empty() {
+                                            channel
+                                        } else {
+                                            entry.channel
+                                        };
+                                        let _ = entry.reply.send(Ok(json!({
+                                            "channel": resolved,
+                                            "names": names,
+                                        })));
+                                    }
                                 }
                             }
                             other if is_error_for_join(other) && !registered => {}
@@ -813,6 +1304,30 @@ async fn run_connection(
                             _ => {}
                         }
                     }
+                    IrcCommand::Raw(command, args)
+                        if command.chars().all(|c| c.is_ascii_digit())
+                            && whois_matches(&pending_whois, &args) =>
+                    {
+                        if let Some(entry) = pending_whois.as_mut() {
+                            match command.as_str() {
+                                "330" => {
+                                    if let Some(account) = args.get(2) {
+                                        entry.lines.push(format!("Logged in as: {account}"));
+                                    }
+                                }
+                                "338" | "378" => {
+                                    let detail = args.last().cloned().unwrap_or_default();
+                                    if !detail.is_empty() {
+                                        entry.lines.push(detail);
+                                    }
+                                }
+                                "671" => {
+                                    entry.lines.push("Secure connection".to_owned());
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -820,7 +1335,14 @@ async fn run_connection(
                 let Some(request) = request else { return (Ok(()), was_connected); };
                 if matches!(request, Request::Quit) {
                     let _ = sender.send_quit("Leaving");
-                    resolve_all_pending(&mut pending_joins, "the connection was closed");
+                    resolve_all_pending(
+                                &mut pending_joins,
+                                &mut pending_list,
+                                &mut pending_whois,
+                                &mut pending_names,
+                                &mut pending_nick,
+                                "the connection was closed",
+                            );
                     return (Ok(()), was_connected);
                 }
                 if !registered {
@@ -828,7 +1350,7 @@ async fn run_connection(
                     continue;
                 }
                 match request {
-                    Request::Send { group, recipient, text, reply } => {
+                    Request::Send { group, recipient, text, action, reply } => {
                         let target = if let Some(channel) = group {
                             let lower = accounts::case_key(&channel);
                             let state = shared.state.lock().await;
@@ -857,14 +1379,19 @@ async fn run_connection(
                             // conversation key is lower-case, which IRC accepts.
                             nick
                         };
-                        let pieces = envelope::split_message(&text, 400);
+                        let pieces = envelope::split_message(&text, if action { 380 } else { 400 });
                         if pieces.is_empty() {
                             let _ = reply.send(Err("the message is empty".into()));
                             continue;
                         }
                         let mut failed = None;
                         for piece in &pieces {
-                            if let Err(error) = sender.send(IrcCommand::PRIVMSG(target.clone(), piece.clone())) {
+                            let body = if action {
+                                format!("\u{1}ACTION {piece}\u{1}")
+                            } else {
+                                piece.clone()
+                            };
+                            if let Err(error) = sender.send(IrcCommand::PRIVMSG(target.clone(), body)) {
                                 failed = Some(format!("the message was not sent: {error}"));
                                 break;
                             }
@@ -878,7 +1405,7 @@ async fn run_connection(
                             }
                         }
                     }
-                    Request::Join { channel, reply } => {
+                    Request::Join { channel, key, reply } => {
                         let lower = accounts::case_key(&channel);
                         let existing = {
                             let state = shared.state.lock().await;
@@ -893,7 +1420,7 @@ async fn run_connection(
                             entry.waiters.push(reply);
                             continue;
                         }
-                        if let Err(error) = sender.send(IrcCommand::JOIN(channel.clone(), None, None)) {
+                        if let Err(error) = sender.send(IrcCommand::JOIN(channel.clone(), key, None)) {
                             let _ = reply.send(Err(format!("cannot join {channel}: {error}")));
                             continue;
                         }
@@ -906,14 +1433,14 @@ async fn run_connection(
                             },
                         );
                     }
-                    Request::Leave { channel, reply } => {
+                    Request::Leave { channel, reason, reply } => {
                         let lower = accounts::case_key(&channel);
                         let existing = {
                             let mut state = shared.state.lock().await;
                             state.channels.remove(&lower).map(|entry| entry.name)
                         };
                         if let Some(name) = existing {
-                            if let Err(error) = sender.send(IrcCommand::PART(name.clone(), None)) {
+                            if let Err(error) = sender.send(IrcCommand::PART(name.clone(), reason)) {
                                 let _ = reply.send(Err(format!("cannot leave {name}: {error}")));
                                 continue;
                             }
@@ -947,6 +1474,85 @@ async fn run_connection(
                         }
                         notify_rooms(shared);
                         let _ = reply.send(Ok(()));
+                    }
+                    Request::List { reply } => {
+                        if pending_list.is_some() {
+                            let _ = reply.send(Err("the channel list is already loading".into()));
+                            continue;
+                        }
+                        if let Err(error) = sender.send(IrcCommand::LIST(None, None)) {
+                            let _ = reply.send(Err(format!("cannot read the channel list: {error}")));
+                            continue;
+                        }
+                        pending_list = Some(PendingList {
+                            entries: Vec::new(),
+                            reply,
+                            deadline: tokio::time::Instant::now() + Duration::from_secs(15),
+                        });
+                    }
+                    Request::Whois { nick, reply } => {
+                        if pending_whois.is_some() {
+                            let _ = reply.send(Err("a WHOIS request is already running".into()));
+                            continue;
+                        }
+                        if let Err(error) = sender.send(IrcCommand::WHOIS(None, nick.clone())) {
+                            let _ = reply.send(Err(format!("cannot query {nick}: {error}")));
+                            continue;
+                        }
+                        pending_whois = Some(PendingWhois {
+                            nick,
+                            lines: Vec::new(),
+                            reply,
+                            deadline: tokio::time::Instant::now() + Duration::from_secs(15),
+                        });
+                    }
+                    Request::Names { channel, reply } => {
+                        if pending_names.is_some() {
+                            let _ = reply.send(Err("a NAMES request is already running".into()));
+                            continue;
+                        }
+                        if let Err(error) = sender.send(IrcCommand::NAMES(channel.clone(), None)) {
+                            let _ = reply.send(Err(format!("cannot list the names: {error}")));
+                            continue;
+                        }
+                        pending_names = Some(PendingNames {
+                            channel: channel.unwrap_or_default(),
+                            names: Vec::new(),
+                            reply,
+                            deadline: tokio::time::Instant::now() + Duration::from_secs(15),
+                        });
+                    }
+                    Request::Nick { nick, reply } => {
+                        if pending_nick.is_some() {
+                            let _ = reply.send(Err("a nickname change is already running".into()));
+                            continue;
+                        }
+                        if let Err(error) = sender.send(IrcCommand::NICK(nick.clone())) {
+                            let _ = reply.send(Err(format!("cannot change the nickname: {error}")));
+                            continue;
+                        }
+                        pending_nick = Some(PendingNick {
+                            nick,
+                            reply,
+                            deadline: tokio::time::Instant::now() + Duration::from_secs(15),
+                        });
+                    }
+                    Request::Command { line, reply } => {
+                        let (command, args) = match parse_raw_line(&line) {
+                            Ok(parsed) => parsed,
+                            Err(error) => {
+                                let _ = reply.send(Err(error));
+                                continue;
+                            }
+                        };
+                        match sender.send(IrcCommand::Raw(command, args)) {
+                            Ok(()) => {
+                                let _ = reply.send(Ok(()));
+                            }
+                            Err(error) => {
+                                let _ = reply.send(Err(format!("cannot send the IRC command: {error}")));
+                            }
+                        }
                     }
                     Request::Typing { target, active, reply } => {
                         let typing = shared.state.lock().await.supports_typing;
@@ -991,23 +1597,74 @@ async fn run_connection(
                         }
                     }
                 }
+                if pending_list.as_ref().is_some_and(|entry| entry.deadline <= now) {
+                    if let Some(entry) = pending_list.take() {
+                        let _ = entry.reply.send(Err(
+                            "the server did not send the channel list in time".into(),
+                        ));
+                    }
+                }
+                if pending_whois.as_ref().is_some_and(|entry| entry.deadline <= now) {
+                    if let Some(entry) = pending_whois.take() {
+                        let _ = entry.reply.send(Err(format!(
+                            "the server did not answer the WHOIS for {}",
+                            entry.nick
+                        )));
+                    }
+                }
+                if pending_names.as_ref().is_some_and(|entry| entry.deadline <= now) {
+                    if let Some(entry) = pending_names.take() {
+                        let _ = entry.reply.send(Err(
+                            "the server did not send the names in time".into(),
+                        ));
+                    }
+                }
+                if pending_nick.as_ref().is_some_and(|entry| entry.deadline <= now) {
+                    if let Some(entry) = pending_nick.take() {
+                        let _ = entry.reply.send(Err(format!(
+                            "the server did not answer the nickname change to {}",
+                            entry.nick
+                        )));
+                    }
+                }
                 if registered {
                     if last_ping.elapsed() >= Duration::from_secs(90) {
                         let token = format!("corvus{}", envelope::now_ms());
                         if let Err(error) = sender.send(IrcCommand::PING(token, None)) {
-                            resolve_all_pending(&mut pending_joins, "the connection was lost");
+                            resolve_all_pending(
+                                &mut pending_joins,
+                                &mut pending_list,
+                                &mut pending_whois,
+                                &mut pending_names,
+                                &mut pending_nick,
+                                "the connection was lost",
+                            );
                             return (Err(format!("cannot ping the IRC server: {error}")), was_connected);
                         }
                         last_ping = Instant::now();
                     }
                     if last_seen.elapsed() > Duration::from_secs(300) {
-                        resolve_all_pending(&mut pending_joins, "the connection timed out");
+                        resolve_all_pending(
+                                &mut pending_joins,
+                                &mut pending_list,
+                                &mut pending_whois,
+                                &mut pending_names,
+                                &mut pending_nick,
+                                "the connection timed out",
+                            );
                         return (Err("the IRC connection timed out".into()), was_connected);
                     }
                 }
             }
             _ = tokio::time::sleep_until(handshake_deadline), if !registered => {
-                resolve_all_pending(&mut pending_joins, "the connection timed out");
+                resolve_all_pending(
+                                &mut pending_joins,
+                                &mut pending_list,
+                                &mut pending_whois,
+                                &mut pending_names,
+                                &mut pending_nick,
+                                "the connection timed out",
+                            );
                 return (Err("the IRC server did not finish the login in time".into()), was_connected);
             }
         }
@@ -1088,6 +1745,10 @@ async fn dispatch(shared: &Arc<Shared>, method: &str, params: &Value) -> Result<
                         .to_owned(),
                 )
             };
+            let action = params
+                .get("action")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let (reply, answer) = oneshot::channel();
             shared
                 .tx
@@ -1095,6 +1756,7 @@ async fn dispatch(shared: &Arc<Shared>, method: &str, params: &Value) -> Result<
                     group,
                     recipient,
                     text,
+                    action,
                     reply,
                 })
                 .map_err(|_| "the IRC connection is not running".to_string())?;
@@ -1106,10 +1768,25 @@ async fn dispatch(shared: &Arc<Shared>, method: &str, params: &Value) -> Result<
             let raw = param(params, &["roomId", "name", "channel"])
                 .ok_or_else(|| "no channel given".to_string())?;
             let channel = accounts::normalize_channel(raw)?;
+            let key = params
+                .get("key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|key| !key.is_empty())
+                .map(str::to_owned);
+            if let Some(key) = &key {
+                if key.contains([' ', '\t', '\r', '\n', ',']) {
+                    return Err("not a valid channel key".into());
+                }
+            }
             let (reply, answer) = oneshot::channel();
             shared
                 .tx
-                .send(Request::Join { channel, reply })
+                .send(Request::Join {
+                    channel,
+                    key,
+                    reply,
+                })
                 .map_err(|_| "the IRC connection is not running".to_string())?;
             let channel = answer.await.map_err(|_| {
                 "the connection was lost before the channel was joined".to_string()
@@ -1120,10 +1797,25 @@ async fn dispatch(shared: &Arc<Shared>, method: &str, params: &Value) -> Result<
             let raw = param(params, &["roomId", "channel"])
                 .ok_or_else(|| "no channel given".to_string())?;
             let channel = accounts::normalize_channel(raw)?;
+            let reason = params
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|reason| !reason.is_empty())
+                .map(str::to_owned);
+            if let Some(reason) = &reason {
+                if reason.contains(['\r', '\n']) {
+                    return Err("the leave reason cannot contain line breaks".into());
+                }
+            }
             let (reply, answer) = oneshot::channel();
             shared
                 .tx
-                .send(Request::Leave { channel, reply })
+                .send(Request::Leave {
+                    channel,
+                    reason,
+                    reply,
+                })
                 .map_err(|_| "the IRC connection is not running".to_string())?;
             answer
                 .await
@@ -1158,6 +1850,103 @@ async fn dispatch(shared: &Arc<Shared>, method: &str, params: &Value) -> Result<
             answer.await.map_err(|_| {
                 "the connection was lost before the topic was changed".to_string()
             })??;
+            Ok(json!({}))
+        }
+        "listChannels" | "listRooms" => {
+            let (reply, answer) = oneshot::channel();
+            shared
+                .tx
+                .send(Request::List { reply })
+                .map_err(|_| "the IRC connection is not running".to_string())?;
+            let result = answer.await.map_err(|_| {
+                "the connection was lost before the channel list arrived".to_string()
+            })??;
+            Ok(result)
+        }
+        "whois" => {
+            let nick = param(params, &["nick", "target", "query"])
+                .ok_or_else(|| "no nickname given".to_string())?
+                .trim()
+                .to_owned();
+            if !valid_nick(&nick) {
+                return Err(format!("not a valid nick: {nick:?}"));
+            }
+            let (reply, answer) = oneshot::channel();
+            shared
+                .tx
+                .send(Request::Whois { nick, reply })
+                .map_err(|_| "the IRC connection is not running".to_string())?;
+            let result = answer
+                .await
+                .map_err(|_| "the connection was lost before the WHOIS arrived".to_string())??;
+            Ok(result)
+        }
+        "names" => {
+            let channel = match param(params, &["roomId", "channel", "name"]) {
+                Some(raw) => Some(accounts::normalize_channel(raw)?),
+                None => None,
+            };
+            let (reply, answer) = oneshot::channel();
+            shared
+                .tx
+                .send(Request::Names { channel, reply })
+                .map_err(|_| "the IRC connection is not running".to_string())?;
+            let result = answer
+                .await
+                .map_err(|_| "the connection was lost before the names arrived".to_string())??;
+            Ok(result)
+        }
+        "nick" => {
+            let nick = param(params, &["nick", "name"])
+                .ok_or_else(|| "no nickname given".to_string())?
+                .trim()
+                .to_owned();
+            if !valid_nick(&nick) {
+                return Err(format!("not a valid nick: {nick:?}"));
+            }
+            let (reply, answer) = oneshot::channel();
+            shared
+                .tx
+                .send(Request::Nick { nick, reply })
+                .map_err(|_| "the IRC connection is not running".to_string())?;
+            let nick = answer
+                .await
+                .map_err(|_| "the connection was lost before the nickname changed".to_string())??;
+            Ok(json!({"nick": nick}))
+        }
+        "command" | "sendCommand" => {
+            let line = if let Some(line) = params
+                .get("line")
+                .or_else(|| params.get("raw"))
+                .and_then(Value::as_str)
+            {
+                line.to_owned()
+            } else if let Some(command) = params.get("command").and_then(Value::as_str) {
+                let mut line = command.trim().to_owned();
+                if let Some(args) = params.get("args").and_then(Value::as_array) {
+                    for arg in args {
+                        let Some(arg) = arg.as_str() else {
+                            return Err("command arguments must be strings".into());
+                        };
+                        line.push(' ');
+                        if arg.is_empty() || arg.contains(' ') || arg.starts_with(':') {
+                            line.push(':');
+                        }
+                        line.push_str(arg);
+                    }
+                }
+                line
+            } else {
+                return Err("no IRC command given".into());
+            };
+            let (reply, answer) = oneshot::channel();
+            shared
+                .tx
+                .send(Request::Command { line, reply })
+                .map_err(|_| "the IRC connection is not running".to_string())?;
+            answer
+                .await
+                .map_err(|_| "the connection was lost before the command was sent".to_string())??;
             Ok(json!({}))
         }
         "roomInfo" => {
@@ -1310,6 +2099,35 @@ mod tests {
         assert_eq!(strip_nick_prefix("+bob"), "bob");
         assert_eq!(strip_nick_prefix("~&carol"), "carol");
         assert_eq!(strip_nick_prefix("dave"), "dave");
+    }
+
+    #[test]
+    fn raw_commands_split_the_trailing_parameter() {
+        assert_eq!(
+            parse_raw_line("privmsg #room :hello world"),
+            Ok((
+                "PRIVMSG".to_owned(),
+                vec!["#room".into(), "hello world".into()]
+            ))
+        );
+        assert_eq!(
+            parse_raw_line("WHOIS alice"),
+            Ok(("WHOIS".to_owned(), vec!["alice".into()]))
+        );
+        assert_eq!(parse_raw_line("QUIT"), Ok(("QUIT".to_owned(), vec![])));
+        assert!(parse_raw_line("PRIVMSG #room :hi\r\nJOIN #evil").is_err());
+        assert!(parse_raw_line("bad-command x").is_err());
+        assert!(parse_raw_line("   ").is_err());
+    }
+
+    #[test]
+    fn nicknames_are_checked_before_changing_them() {
+        assert!(valid_nick("Alice_1"));
+        assert!(valid_nick("bob[away]"));
+        assert!(!valid_nick(""));
+        assert!(!valid_nick("#channel"));
+        assert!(!valid_nick("two nicks"));
+        assert!(!valid_nick("nick,name"));
     }
 
     #[test]

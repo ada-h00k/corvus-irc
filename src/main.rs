@@ -27,6 +27,9 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const PROTOCOL_VERSION: u32 = 1;
 
 fn main() {
+    // Read Corvus's unlock secret once and remove it from the environment
+    // before any worker thread starts.
+    accounts::init_secrets();
     // The `irc` crate uses rustls, which needs a process-wide crypto provider.
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -95,6 +98,10 @@ fn help() {
          non-standard port). The passwords can also come from CORVUS_IRC_SASL_PASSWORD\n\
          and CORVUS_IRC_SERVER_PASSWORD; Corvus passes them that way so they never show\n\
          up in the process list. TLS is on unless --no-tls is given.\n\
+         \n\
+         Corvus also passes its unlock secret as CORVUS_CLI_SECRET. When that variable\n\
+         is set, the stored account configuration is encrypted; without it the file is\n\
+         plain text with owner-only permissions.\n\
          \n\
          The account directory lives in $XDG_DATA_HOME/corvus-irc (falling back to\n\
          $HOME/.local/share/corvus-irc). CORVUS_IRC_DATA_DIR overrides the location."
@@ -236,7 +243,7 @@ fn login(args: &[String]) -> Result<(), String> {
         None => Vec::new(),
     };
     let account = accounts::account_id(&server, port, tls, &nick);
-    if accounts::account_dir(&account).join("config.json").exists() {
+    if accounts::config_exists(&account)? {
         // Logging in again updates the credentials but keeps channels the user
         // joined since the first login, unless a channel list was given.
         let previous = accounts::load_config(&account)?;

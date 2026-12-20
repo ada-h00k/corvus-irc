@@ -14,7 +14,7 @@ Corvus (Qt)  ──JSON-RPC over stdin/stdout──▶  corvus-cli     (Signal)
 One account is one IRC server plus one nick. Corvus runs one `jsonRpc` process
 per account, so several servers can be connected at the same time.
 
-## What works in 1.0
+## What works in 1.1
 
 | Area | State |
 | --- | --- |
@@ -54,7 +54,9 @@ Rust 1.85 or newer.
    Optional: `--port <port>`, `--no-tls`, `--sasl-password` or
    `CORVUS_IRC_SASL_PASSWORD`, `--server-password` or
    `CORVUS_IRC_SERVER_PASSWORD`. Corvus passes the passwords in the
-   environment, never on the command line.
+   environment, never on the command line. When a SASL password is configured,
+   the login fails if the server does not offer, grant or accept SASL; the
+   backend does not fall back to an unauthenticated connection.
 
    The printed line is the account id, for example `alice@irc.libera.chat`
    (or `alice@irc.example.org:6667` for a non-standard port).
@@ -63,7 +65,18 @@ Rust 1.85 or newer.
 
 Accounts live under `$CORVUS_IRC_DATA_DIR`, else
 `$XDG_DATA_HOME/corvus-irc/accounts/<hash>/`, with `0600` permissions for the
-config and `0700` for the directories.
+config and `0700` for the directories. When Corvus starts the backend, it
+passes its unlock secret (from the OS keychain or the Corvus passphrase) as
+`CORVUS_CLI_SECRET`. `corvus-irc` then encrypts the config file with Argon2id
+and XChaCha20-Poly1305, so the IRC and SASL passwords are not stored in plain
+text. Existing plain text configs are encrypted automatically on the first run
+with a secret. After a passphrase change Corvus also passes
+`CORVUS_CLI_SECRET_PREVIOUS`; the backend uses it to open the file and then
+re-encrypts it with the new secret. Without `CORVUS_CLI_SECRET` (for example a
+manual `corvus-irc login`) the config stays plain text; an encrypted config
+cannot be opened without the matching secret, while `logout` works without it.
+On Windows the file inherits the permissions of the user profile; corvus-irc
+does not set an ACL there.
 
 `corvus-irc logout -a <account>` removes the local account config. It does not
 log you out on the IRC server (IRC has no such logout).

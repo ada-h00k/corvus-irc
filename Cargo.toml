@@ -1,6 +1,6 @@
 [package]
 name = "corvus-irc"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "AGPL-3.0-only"
@@ -12,10 +12,13 @@ name = "corvus-irc"
 path = "src/main.rs"
 
 [dependencies]
+argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
 base64 = "0.22"
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 futures-util = "0.3"
 irc = { version = "1.1.0", default-features = false, features = ["tls-rust", "encoding"] }
+ring = { version = "0.17", default-features = false, features = ["alloc"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

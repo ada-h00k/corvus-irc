@@ -5,35 +5,305 @@
 //! name is an opaque hash of the account id, so backups and directory listings
 //! do not repeat who the user talks to. The real id and the login live inside.
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use ring::rand::SecureRandom;
 use serde::{Deserialize, Serialize};
+use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+/// Maximum number of channels stored for one account.
+pub const MAX_CHANNELS: usize = 100;
+
+const ENVELOPE_VERSION: u32 = 1;
+const KDF_NAME: &str = "argon2id";
+const CIPHER_NAME: &str = "xchacha20poly1305";
+const SALT_LEN: usize = 16;
+const NONCE_LEN: usize = 24;
+const KEY_LEN: usize = 32;
+/// 64 MiB, matching the defaults corvus-cli uses for its keyring.
+const ARGON2_MEMORY_KIB: u32 = 65_536;
+const ARGON2_ITERATIONS: u32 = 3;
+const ARGON2_LANES: u32 = 1;
+const ACCOUNT_CONFIG_AAD: &[u8] = b"corvus-irc:account-config:v1";
+const KEY_CACHE_CAPACITY: usize = 8;
+
+/// The unlock secret Corvus passes to its backends. The current secret is used
+/// for new encryptions; the previous secret only opens data after a passphrase
+/// change so it can be re-encrypted with the current one.
+#[derive(Default)]
+struct Secrets {
+    current: Option<String>,
+    previous: Option<String>,
+}
+
+impl Secrets {
+    fn primary(&self) -> Option<&str> {
+        self.current
+            .as_deref()
+            .or(self.previous.as_deref())
+            .filter(|value| !value.is_empty())
+    }
+
+    fn candidates(&self) -> Vec<&str> {
+        let mut out = Vec::with_capacity(2);
+        if let Some(primary) = self.primary() {
+            out.push(primary);
+        }
+        if let Some(previous) = self.previous.as_deref() {
+            if !previous.is_empty() && !out.contains(&previous) {
+                out.push(previous);
+            }
+        }
+        out
+    }
+}
+
+static SECRETS: OnceLock<Secrets> = OnceLock::new();
+
+struct CachedKey {
+    tag: [u8; 32],
+    key: [u8; KEY_LEN],
+}
+
+static KEY_CACHE: OnceLock<Mutex<Vec<CachedKey>>> = OnceLock::new();
+
+#[derive(Serialize, Deserialize)]
+struct EncryptedConfig {
+    version: u32,
+    kdf: String,
+    cipher: String,
+    salt: String,
+    nonce: String,
+    ciphertext: String,
+}
+
+/// Reads Corvus's unlock secret from the environment once and removes the
+/// variables so the long-running process does not keep them in its environment.
+pub fn init_secrets() {
+    let _ = SECRETS.get_or_init(read_secrets_from_env);
+}
+
+fn secrets() -> &'static Secrets {
+    SECRETS.get_or_init(read_secrets_from_env)
+}
+
+fn read_secrets_from_env() -> Secrets {
+    Secrets {
+        current: take_env_secret("CORVUS_CLI_SECRET"),
+        previous: take_env_secret("CORVUS_CLI_SECRET_PREVIOUS"),
+    }
+}
+
+fn take_env_secret(name: &str) -> Option<String> {
+    let value = std::env::var_os(name);
+    std::env::remove_var(name);
+    value
+        .and_then(|value| value.into_string().ok())
+        .filter(|value| !value.is_empty())
+}
+
+fn random_bytes<const N: usize>() -> Result<[u8; N], String> {
+    let rng = ring::rand::SystemRandom::new();
+    let mut bytes = [0u8; N];
+    rng.fill(&mut bytes)
+        .map_err(|_| "cannot get random bytes from the system".to_string())?;
+    Ok(bytes)
+}
+
+fn cache_tag(secret: &str, salt: &[u8; SALT_LEN]) -> [u8; 32] {
+    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+    context.update(b"corvus-irc account key cache");
+    context.update(salt);
+    context.update(secret.as_bytes());
+    let digest = context.finish();
+    let mut tag = [0u8; 32];
+    tag.copy_from_slice(digest.as_ref());
+    tag
+}
+
+/// Derives the config key with Argon2id. The derived key is cached per salt
+/// and secret so saving a config after each channel join does not repeat the
+/// expensive derivation.
+fn derive_key(secret: &str, salt: &[u8; SALT_LEN]) -> Result<[u8; KEY_LEN], String> {
+    let tag = cache_tag(secret, salt);
+    let cache = KEY_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(entries) = cache.lock() {
+        if let Some(entry) = entries.iter().find(|entry| entry.tag == tag) {
+            return Ok(entry.key);
+        }
+    }
+    let params = argon2::Params::new(
+        ARGON2_MEMORY_KIB,
+        ARGON2_ITERATIONS,
+        ARGON2_LANES,
+        Some(KEY_LEN),
+    )
+    .map_err(|error| format!("cannot set up the account key derivation: {error}"))?;
+    let argon2 = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+    let mut key = [0u8; KEY_LEN];
+    argon2
+        .hash_password_into(secret.as_bytes(), salt, &mut key)
+        .map_err(|error| format!("cannot derive the account key: {error}"))?;
+    if let Ok(mut entries) = cache.lock() {
+        if entries.len() >= KEY_CACHE_CAPACITY {
+            entries.remove(0);
+        }
+        entries.push(CachedKey { tag, key });
+    }
+    Ok(key)
+}
+
+fn decode_fixed<const N: usize>(value: &str, what: &str) -> Result<[u8; N], String> {
+    let bytes = STANDARD
+        .decode(value)
+        .map_err(|_| format!("the encrypted account has an invalid {what}"))?;
+    bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| format!("the encrypted account has an invalid {what}"))
+}
+
+fn encrypt_config(
+    config: &AccountConfig,
+    secret: &str,
+    salt: &[u8; SALT_LEN],
+) -> Result<String, String> {
+    let plaintext = serde_json::to_vec(config)
+        .map_err(|error| format!("cannot encode the account: {error}"))?;
+    let key = derive_key(secret, salt)?;
+    let cipher = XChaCha20Poly1305::new_from_slice(&key)
+        .map_err(|_| "cannot set up the account cipher".to_string())?;
+    let nonce_bytes: [u8; NONCE_LEN] = random_bytes()?;
+    let ciphertext = cipher
+        .encrypt(
+            XNonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: &plaintext,
+                aad: ACCOUNT_CONFIG_AAD,
+            },
+        )
+        .map_err(|_| "cannot encrypt the account configuration".to_string())?;
+    let envelope = EncryptedConfig {
+        version: ENVELOPE_VERSION,
+        kdf: KDF_NAME.to_string(),
+        cipher: CIPHER_NAME.to_string(),
+        salt: STANDARD.encode(salt),
+        nonce: STANDARD.encode(nonce_bytes),
+        ciphertext: STANDARD.encode(ciphertext),
+    };
+    serde_json::to_string_pretty(&envelope)
+        .map_err(|error| format!("cannot encode the encrypted account: {error}"))
+}
+
+fn decrypt_config(envelope: &EncryptedConfig, secret: &str) -> Result<AccountConfig, String> {
+    if envelope.version != ENVELOPE_VERSION
+        || envelope.kdf != KDF_NAME
+        || envelope.cipher != CIPHER_NAME
+    {
+        return Err("the encrypted account uses an unsupported format".into());
+    }
+    let salt: [u8; SALT_LEN] = decode_fixed(&envelope.salt, "salt")?;
+    let nonce: [u8; NONCE_LEN] = decode_fixed(&envelope.nonce, "nonce")?;
+    let ciphertext = STANDARD
+        .decode(&envelope.ciphertext)
+        .map_err(|_| "the encrypted account is damaged".to_string())?;
+    let key = derive_key(secret, &salt)?;
+    let cipher = XChaCha20Poly1305::new_from_slice(&key)
+        .map_err(|_| "cannot set up the account cipher".to_string())?;
+    let plaintext = cipher
+        .decrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: &ciphertext,
+                aad: ACCOUNT_CONFIG_AAD,
+            },
+        )
+        .map_err(|_| "wrong secret or damaged data".to_string())?;
+    serde_json::from_slice(&plaintext).map_err(|_| "the decrypted account is damaged".to_string())
+}
+
+fn existing_salt(path: &Path) -> Option<[u8; SALT_LEN]> {
+    let text = fs::read_to_string(path).ok()?;
+    let envelope: EncryptedConfig = serde_json::from_str(&text).ok()?;
+    decode_fixed(&envelope.salt, "salt").ok()
+}
+
+fn stored_config_is_encrypted(path: &Path) -> Result<bool, String> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(format!("cannot read the account configuration: {error}")),
+    };
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|error| format!("the account configuration is damaged: {error}"))?;
+    Ok(value.get("ciphertext").is_some())
+}
+
+fn validate_stored_config(account: &str, config: AccountConfig) -> Result<AccountConfig, String> {
+    if config.account != account || config.server.is_empty() || config.nick.is_empty() {
+        return Err(format!("the account {account:?} is damaged"));
+    }
+    Ok(config)
+}
+
+fn root_from(
+    data_dir: Option<OsString>,
+    xdg_data_home: Option<OsString>,
+    home: Option<OsString>,
+) -> Result<PathBuf, String> {
+    if let Some(dir) = data_dir {
+        let path = PathBuf::from(dir);
+        if !path.as_os_str().is_empty() {
+            return Ok(path);
+        }
+    }
+    if let Some(data) = xdg_data_home {
+        let path = PathBuf::from(data);
+        if !path.as_os_str().is_empty() {
+            return Ok(path.join("corvus-irc"));
+        }
+    }
+    if let Some(home) = home {
+        let path = PathBuf::from(home);
+        if !path.as_os_str().is_empty() {
+            return Ok(path.join(".local/share/corvus-irc"));
+        }
+    }
+    Err("cannot find the data directory: set HOME or XDG_DATA_HOME".into())
+}
 
 /// `<data>/corvus-irc`, following the XDG base directory rules the Qt side
 /// uses for its own history. `CORVUS_IRC_DATA_DIR` overrides it (used by tests
-/// and unusual setups).
-pub fn root() -> PathBuf {
-    if let Some(dir) = std::env::var_os("CORVUS_IRC_DATA_DIR") {
-        let path = PathBuf::from(dir);
-        if !path.as_os_str().is_empty() {
-            return path;
-        }
-    }
-    if let Some(data) = std::env::var_os("XDG_DATA_HOME") {
-        let path = PathBuf::from(data);
-        if !path.as_os_str().is_empty() {
-            return path.join("corvus-irc");
-        }
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home).join(".local/share/corvus-irc");
-    }
-    std::env::temp_dir().join("corvus-irc")
+/// and unusual setups). A missing `HOME` and `XDG_DATA_HOME` is an error
+/// rather than a shared temporary directory.
+pub fn root() -> Result<PathBuf, String> {
+    root_from(
+        std::env::var_os("CORVUS_IRC_DATA_DIR"),
+        std::env::var_os("XDG_DATA_HOME"),
+        std::env::var_os("HOME"),
+    )
 }
 
-/// A stable, opaque directory name for one account id.
+/// A stable, opaque directory name for one account id. SHA-256 keeps a
+/// crafted account id from colliding with another account's directory.
 pub fn directory_name(account: &str) -> String {
-    // FNV-1a, 64 bit: short, dependency-free and stable across releases.
+    let digest = ring::digest::digest(&ring::digest::SHA256, account.as_bytes());
+    let mut name = String::with_capacity(digest.as_ref().len() * 2);
+    for byte in digest.as_ref() {
+        let _ = write!(name, "{byte:02x}");
+    }
+    name
+}
+
+/// The FNV-1a directory name used by earlier builds. It is only consulted to
+/// find existing accounts and move them once they are written again.
+fn legacy_directory_name(account: &str) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in account.as_bytes() {
         hash ^= u64::from(*byte);
@@ -42,25 +312,36 @@ pub fn directory_name(account: &str) -> String {
     format!("{hash:016x}")
 }
 
+fn account_dir_in(root: &Path, account: &str) -> PathBuf {
+    root.join("accounts").join(directory_name(account))
+}
+
+fn legacy_account_dir_in(root: &Path, account: &str) -> PathBuf {
+    root.join("accounts").join(legacy_directory_name(account))
+}
+
 /// The directory of one account, whether or not it exists yet.
-pub fn account_dir(account: &str) -> PathBuf {
-    root().join("accounts").join(directory_name(account))
+pub fn account_dir(account: &str) -> Result<PathBuf, String> {
+    Ok(account_dir_in(&root()?, account))
+}
+
+fn legacy_account_dir(account: &str) -> Result<PathBuf, String> {
+    Ok(legacy_account_dir_in(&root()?, account))
 }
 
 #[cfg(unix)]
-pub fn create_account_dir(account: &str) -> std::io::Result<()> {
+fn create_dir_private(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    let dir = account_dir(account);
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(&dir)?;
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+        .create(dir)?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
 }
 
 #[cfg(not(unix))]
-pub fn create_account_dir(account: &str) -> std::io::Result<()> {
-    fs::create_dir_all(account_dir(account))
+fn create_dir_private(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)
 }
 
 /// Atomic write, owner-only on Unix. The config holds passwords, so the file
@@ -108,7 +389,7 @@ pub fn default_port(tls: bool) -> u16 {
 /// The configuration of one account. `account` is the canonical account id,
 /// `nick` keeps the spelling the user gave, `channels` are the channels the
 /// backend rejoins after a reconnect.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountConfig {
     pub account: String,
     pub server: String,
@@ -121,6 +402,24 @@ pub struct AccountConfig {
     pub sasl_password: Option<String>,
     #[serde(default)]
     pub channels: Vec<String>,
+}
+
+impl std::fmt::Debug for AccountConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountConfig")
+            .field("account", &self.account)
+            .field("server", &self.server)
+            .field("port", &self.port)
+            .field("tls", &self.tls)
+            .field("nick", &self.nick)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field(
+                "sasl_password",
+                &self.sasl_password.as_ref().map(|_| "<redacted>"),
+            )
+            .field("channels", &self.channels)
+            .finish()
+    }
 }
 
 /// Lower-case key for case-insensitive IRC comparisons (nicks, channels).
@@ -201,6 +500,9 @@ pub fn parse_channels(text: &str) -> Result<Vec<String>, String> {
             .iter()
             .any(|existing| case_key(existing) == case_key(&channel))
         {
+            if out.len() >= MAX_CHANNELS {
+                return Err(format!("too many channels (at most {MAX_CHANNELS})"));
+            }
             out.push(channel);
         }
     }
@@ -218,30 +520,117 @@ pub fn account_id(server: &str, port: u16, tls: bool, nick: &str) -> String {
     }
 }
 
-/// Stores the account id and the configuration of one account.
+/// Stores the account id and the configuration of one account. When an unlock
+/// secret is available, the configuration is encrypted with it.
 pub fn save_config(config: &AccountConfig) -> Result<(), String> {
-    let dir = account_dir(&config.account);
-    create_account_dir(&config.account)
-        .map_err(|e| format!("cannot create the account directory: {e}"))?;
-    let json = serde_json::to_string_pretty(config)
-        .map_err(|e| format!("cannot encode the account: {e}"))?;
-    write_atomic(&dir.join("account"), config.account.as_bytes())
-        .map_err(|e| format!("cannot store the account id: {e}"))?;
-    write_atomic(&dir.join("config.json"), json.as_bytes())
-        .map_err(|e| format!("cannot store the account configuration: {e}"))
+    let root = root()?;
+    save_config_at(&root, config, secrets())
 }
 
-/// Loads the configuration of one account.
+fn save_config_at(root: &Path, config: &AccountConfig, secrets: &Secrets) -> Result<(), String> {
+    let dir = account_dir_in(root, &config.account);
+    let legacy = legacy_account_dir_in(root, &config.account);
+    let config_path = dir.join("config.json");
+    let stored = if let Some(secret) = secrets.primary() {
+        let salt = match existing_salt(&config_path) {
+            Some(salt) => salt,
+            None => random_bytes::<SALT_LEN>()?,
+        };
+        encrypt_config(config, secret, &salt)?
+    } else {
+        if stored_config_is_encrypted(&config_path)?
+            || stored_config_is_encrypted(&legacy.join("config.json"))?
+        {
+            return Err(format!(
+                "the account {:?} is encrypted; set CORVUS_CLI_SECRET to save it",
+                config.account
+            ));
+        }
+        serde_json::to_string_pretty(config)
+            .map_err(|e| format!("cannot encode the account: {e}"))?
+    };
+    create_dir_private(&dir).map_err(|e| format!("cannot create the account directory: {e}"))?;
+    write_atomic(&dir.join("account"), config.account.as_bytes())
+        .map_err(|e| format!("cannot store the account id: {e}"))?;
+    write_atomic(&config_path, stored.as_bytes())
+        .map_err(|e| format!("cannot store the account configuration: {e}"))?;
+    // Earlier builds used an FNV-1a directory name. Drop that copy once the new
+    // one is complete so no stale credentials stay behind.
+    if legacy != dir && legacy.is_dir() {
+        let _ = fs::remove_dir_all(&legacy);
+    }
+    Ok(())
+}
+
+/// Loads the configuration of one account. Encrypted configs require the
+/// matching secret; plaintext configs are encrypted on load when a secret is
+/// available.
 pub fn load_config(account: &str) -> Result<AccountConfig, String> {
-    let path = account_dir(account).join("config.json");
+    let root = root()?;
+    load_config_at(&root, account, secrets())
+}
+
+fn load_config_at(root: &Path, account: &str, secrets: &Secrets) -> Result<AccountConfig, String> {
+    let mut path = account_dir_in(root, account).join("config.json");
+    let mut from_legacy = false;
+    if !path.exists() {
+        let legacy_path = legacy_account_dir_in(root, account).join("config.json");
+        if legacy_path.exists() {
+            path = legacy_path;
+            from_legacy = true;
+        }
+    }
     let text = fs::read_to_string(&path)
         .map_err(|e| format!("cannot read the account {account:?}: {e}"))?;
-    let config: AccountConfig = serde_json::from_str(&text)
+    let value: serde_json::Value = serde_json::from_str(&text)
         .map_err(|e| format!("the account {account:?} is damaged: {e}"))?;
-    if config.account != account || config.server.is_empty() || config.nick.is_empty() {
-        return Err(format!("the account {account:?} is damaged"));
+    if value.get("ciphertext").is_some() {
+        let envelope: EncryptedConfig = serde_json::from_value(value)
+            .map_err(|e| format!("the account {account:?} is damaged: {e}"))?;
+        let Some(primary) = secrets.primary() else {
+            return Err(format!(
+                "the account {account:?} is encrypted; set CORVUS_CLI_SECRET or start it from Corvus"
+            ));
+        };
+        let mut found: Option<(&str, AccountConfig)> = None;
+        for candidate in secrets.candidates() {
+            if let Ok(config) = decrypt_config(&envelope, candidate) {
+                found = Some((candidate, config));
+                break;
+            }
+        }
+        let Some((used, config)) = found else {
+            return Err(format!(
+                "cannot decrypt the account {account:?}: wrong CORVUS_CLI_SECRET or damaged configuration"
+            ));
+        };
+        let config = validate_stored_config(account, config)?;
+        if used != primary || from_legacy {
+            if let Err(error) = save_config_at(root, &config, secrets) {
+                eprintln!("corvus-irc: cannot re-encrypt the account configuration: {error}");
+            }
+        }
+        Ok(config)
+    } else {
+        let config: AccountConfig = serde_json::from_value(value)
+            .map_err(|e| format!("the account {account:?} is damaged: {e}"))?;
+        let config = validate_stored_config(account, config)?;
+        if secrets.primary().is_some() {
+            if let Err(error) = save_config_at(root, &config, secrets) {
+                eprintln!("corvus-irc: cannot encrypt the account configuration: {error}");
+            }
+        }
+        Ok(config)
     }
-    Ok(config)
+}
+
+/// True when one account has a stored configuration, including configs
+/// written by earlier builds under the old directory name.
+pub fn config_exists(account: &str) -> Result<bool, String> {
+    if account_dir(account)?.join("config.json").exists() {
+        return Ok(true);
+    }
+    Ok(legacy_account_dir(account)?.join("config.json").exists())
 }
 
 /// The account id stored in one directory, if it is a corvus-irc account.
@@ -257,7 +646,9 @@ pub fn account_of(dir: &Path) -> Option<String> {
 
 /// Every account with a directory, sorted for stable output.
 pub fn list() -> Vec<String> {
-    let base = root().join("accounts");
+    let Ok(base) = root().map(|root| root.join("accounts")) else {
+        return Vec::new();
+    };
     let Ok(entries) = fs::read_dir(&base) else {
         return Vec::new();
     };
@@ -267,16 +658,27 @@ pub fn list() -> Vec<String> {
         .filter_map(|entry| account_of(&entry.path()))
         .collect();
     accounts.sort();
+    accounts.dedup();
     accounts
 }
 
-/// Removes an account and everything stored for it.
+/// Removes an account and everything stored for it, including a directory
+/// left under the old name by an earlier build.
 pub fn remove(account: &str) -> Result<(), String> {
-    let dir = account_dir(account);
-    if !dir.is_dir() {
+    let dir = account_dir(account)?;
+    let legacy = legacy_account_dir(account)?;
+    let mut removed = false;
+    for candidate in [dir, legacy] {
+        if candidate.is_dir() {
+            fs::remove_dir_all(&candidate)
+                .map_err(|e| format!("cannot remove the account {account:?}: {e}"))?;
+            removed = true;
+        }
+    }
+    if !removed {
         return Err(format!("no such account: {account}"));
     }
-    fs::remove_dir_all(&dir).map_err(|e| format!("cannot remove the account {account:?}: {e}"))
+    Ok(())
 }
 
 #[cfg(test)]
@@ -290,8 +692,59 @@ mod tests {
         let c = directory_name("bob@irc.example.org");
         assert_eq!(a, b);
         assert_ne!(a, c);
-        assert_eq!(a.len(), 16);
+        assert_eq!(a.len(), 64);
         assert!(!a.contains("alice") && !a.contains("example"));
+        let legacy = legacy_directory_name("alice@irc.example.org");
+        assert_eq!(legacy.len(), 16);
+        assert_ne!(legacy, a);
+    }
+
+    #[test]
+    fn the_data_directory_needs_a_home_or_an_override() {
+        let none: Option<OsString> = None;
+        assert_eq!(
+            root_from(Some(OsString::from("/custom")), none.clone(), none.clone())
+                .expect("override"),
+            PathBuf::from("/custom")
+        );
+        assert_eq!(
+            root_from(
+                none.clone(),
+                Some(OsString::from("/xdg")),
+                Some(OsString::from("/home/u"))
+            )
+            .expect("xdg"),
+            PathBuf::from("/xdg/corvus-irc")
+        );
+        assert_eq!(
+            root_from(none.clone(), none.clone(), Some(OsString::from("/home/u"))).expect("home"),
+            PathBuf::from("/home/u/.local/share/corvus-irc")
+        );
+        assert!(root_from(
+            none.clone(),
+            Some(OsString::from("")),
+            Some(OsString::from(""))
+        )
+        .is_err());
+        assert!(root_from(none.clone(), none.clone(), none).is_err());
+    }
+
+    #[test]
+    fn debug_output_hides_passwords() {
+        let config = AccountConfig {
+            account: "alice@irc.example.org".into(),
+            server: "irc.example.org".into(),
+            port: 6697,
+            tls: true,
+            nick: "Alice".into(),
+            password: Some("server-secret".into()),
+            sasl_password: Some("nickserv-secret".into()),
+            channels: vec!["#test".into()],
+        };
+        let text = format!("{config:?}");
+        assert!(!text.contains("server-secret"));
+        assert!(!text.contains("nickserv-secret"));
+        assert!(text.contains("redacted"));
     }
 
     #[test]
@@ -335,6 +788,11 @@ mod tests {
             vec!["#a".to_string(), "#b".to_string()]
         );
         assert!(parse_channels("#a, bad channel").is_err());
+        let many = (0..=MAX_CHANNELS)
+            .map(|index| format!("#c{index}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(parse_channels(&many).is_err());
     }
 
     #[test]
@@ -354,7 +812,7 @@ mod tests {
     }
 
     #[test]
-    fn a_config_round_trips_on_disk() {
+    fn a_config_round_trips_on_disk_and_migrates_from_the_old_name() {
         let dir = std::env::temp_dir().join(format!("corvus-irc-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         // SAFETY: this is the only test that changes the environment variable.
@@ -373,10 +831,123 @@ mod tests {
         save_config(&config).expect("save");
         assert_eq!(list(), vec![account.to_string()]);
         assert_eq!(load_config(account).expect("load"), config);
+
+        // An account written by an earlier build lives under the FNV-1a name.
+        let legacy_dir = dir.join("accounts").join(legacy_directory_name(account));
+        fs::create_dir_all(&legacy_dir).expect("legacy directory");
+        let json = serde_json::to_string_pretty(&config).expect("encode");
+        fs::write(legacy_dir.join("account"), account).expect("legacy account");
+        fs::write(legacy_dir.join("config.json"), json).expect("legacy config");
+        fs::remove_dir_all(account_dir(account).expect("new directory")).expect("remove new");
+        assert!(config_exists(account).expect("exists"));
+        assert_eq!(list(), vec![account.to_string()]);
+        assert_eq!(load_config(account).expect("load legacy"), config);
+
+        save_config(&config).expect("migrate");
+        assert!(!legacy_dir.exists());
+        assert!(account_dir(account).expect("new directory").is_dir());
+        assert_eq!(list(), vec![account.to_string()]);
+
         remove(account).expect("remove");
         assert!(list().is_empty());
         let _ = fs::remove_dir_all(&dir);
         // SAFETY: as above.
         unsafe { std::env::remove_var("CORVUS_IRC_DATA_DIR") };
+    }
+
+    fn vault_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("corvus-irc-vault-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn test_config(account: &str) -> AccountConfig {
+        AccountConfig {
+            account: account.into(),
+            server: "irc.example.org".into(),
+            port: 6697,
+            tls: true,
+            nick: "Alice".into(),
+            password: Some("server-secret".into()),
+            sasl_password: Some("nickserv-secret".into()),
+            channels: vec!["#test".into()],
+        }
+    }
+
+    fn secret(value: &str) -> Secrets {
+        Secrets {
+            current: Some(value.into()),
+            previous: None,
+        }
+    }
+
+    #[test]
+    fn encrypted_config_round_trips_and_hides_passwords() {
+        let dir = vault_dir("encrypted");
+        let account = "alice@irc.example.org";
+        let config = test_config(account);
+        let key = secret("corvus-test-secret");
+        save_config_at(&dir, &config, &key).expect("save");
+        let path = account_dir_in(&dir, account).join("config.json");
+        let stored = fs::read_to_string(&path).expect("read");
+        assert!(stored.contains("\"ciphertext\""));
+        assert!(!stored.contains("server-secret"));
+        assert!(!stored.contains("nickserv-secret"));
+        assert!(!stored.contains("irc.example.org"));
+        assert_eq!(load_config_at(&dir, account, &key).expect("load"), config);
+
+        // Without the secret an existing encrypted config must not be overwritten.
+        assert!(save_config_at(&dir, &config, &Secrets::default()).is_err());
+        assert_eq!(load_config_at(&dir, account, &key).expect("load"), config);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plaintext_config_is_encrypted_when_a_secret_becomes_available() {
+        let dir = vault_dir("migrate");
+        let account = "bob@irc.example.org";
+        let config = test_config(account);
+        let none = Secrets::default();
+        save_config_at(&dir, &config, &none).expect("save plain");
+        let path = account_dir_in(&dir, account).join("config.json");
+        let stored = fs::read_to_string(&path).expect("read");
+        assert!(stored.contains("server-secret"));
+
+        let key = secret("corvus-test-secret");
+        assert_eq!(load_config_at(&dir, account, &key).expect("load"), config);
+        let stored = fs::read_to_string(&path).expect("read");
+        assert!(stored.contains("\"ciphertext\""));
+        assert!(!stored.contains("server-secret"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encrypted_config_requires_the_right_secret_and_rotates_from_previous() {
+        let dir = vault_dir("rotation");
+        let account = "carol@irc.example.org";
+        let config = test_config(account);
+        let old = secret("old-corvus-secret");
+        save_config_at(&dir, &config, &old).expect("save");
+
+        let error = load_config_at(&dir, account, &Secrets::default()).expect_err("needs a secret");
+        assert!(error.contains("encrypted"));
+        assert!(load_config_at(&dir, account, &secret("wrong-corvus-secret")).is_err());
+
+        let rotate = Secrets {
+            current: Some("new-corvus-secret".into()),
+            previous: Some("old-corvus-secret".into()),
+        };
+        assert_eq!(
+            load_config_at(&dir, account, &rotate).expect("rotate"),
+            config
+        );
+        let new_only = secret("new-corvus-secret");
+        assert_eq!(
+            load_config_at(&dir, account, &new_only).expect("new secret"),
+            config
+        );
+        assert!(load_config_at(&dir, account, &old).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

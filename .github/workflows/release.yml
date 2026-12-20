@@ -14,7 +14,7 @@ on:
       tag:
         description: Release tag that receives the files
         required: true
-        default: v1.0.0
+        default: v1.1.0
 
 permissions:
   contents: read
@@ -50,7 +50,7 @@ jobs:
           ref: ${{ inputs.tag || github.ref_name }}
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
 
@@ -76,7 +76,7 @@ jobs:
         shell: pwsh
         run: |
           if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
-            choco install nasm -y --no-progress
+            choco install nasm --version=3.2.0 -y --no-progress
             $nasmDir = 'C:\Program Files\NASM'
             if (-not (Test-Path (Join-Path $nasmDir 'nasm.exe'))) {
               throw 'NASM was not installed'

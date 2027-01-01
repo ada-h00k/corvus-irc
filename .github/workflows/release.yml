@@ -14,7 +14,7 @@ on:
       tag:
         description: Release tag that receives the files
         required: true
-        default: v1.1.0
+        default: v1.1.1
 
 permissions:
   contents: read
@@ -31,6 +31,11 @@ jobs:
             runner: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             artifact: corvus-irc-linux-x86_64
+            file: corvus-irc
+          - name: Linux aarch64
+            runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            artifact: corvus-irc-linux-aarch64
             file: corvus-irc
           - name: Windows x86_64
             runner: windows-2022
@@ -53,6 +58,15 @@ jobs:
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
+
+      # ring and aws-lc-sys build C code; the arm64 image may lack these tools.
+      - name: Install Linux build dependencies (aarch64)
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes build-essential cmake clang libclang-dev pkg-config
 
       - name: Set up MSVC
         if: runner.os == 'Windows'
@@ -139,6 +153,11 @@ jobs:
           cp artifacts/corvus-irc-linux-x86_64/corvus-irc stage/linux/corvus-irc
           chmod 755 stage/linux/corvus-irc
           tar -C stage/linux -czf "dist/corvus-irc-${version}-linux-x86_64.tar.gz" corvus-irc
+
+          mkdir -p stage/linux-aarch64
+          cp artifacts/corvus-irc-linux-aarch64/corvus-irc stage/linux-aarch64/corvus-irc
+          chmod 755 stage/linux-aarch64/corvus-irc
+          tar -C stage/linux-aarch64 -czf "dist/corvus-irc-${version}-linux-aarch64.tar.gz" corvus-irc
 
           mkdir -p stage/macos
           cp artifacts/corvus-irc-macos-arm64/corvus-irc stage/macos/corvus-irc
